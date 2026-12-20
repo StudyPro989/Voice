@@ -1,0 +1,6 @@
+{
+  "name": "VOICEFORGE",
+  "description": "On-device AI voiceover studio for creators with local neural text-to-speech, paragraph-level controls, real-time waveform playback, and WAV/M4A export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
