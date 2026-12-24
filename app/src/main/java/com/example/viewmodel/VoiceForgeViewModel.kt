@@ -288,6 +288,7 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
         return when {
             voice?.source == VoiceSource.CUSTOM_AI -> {
                 GeminiTtsEngine.synthesizeToWavFile(
+                    context = getApplication(),
                     text = text,
                     baseVoiceName = voice.baseVoiceName,
                     stylePrompt = voice.stylePrompt,
@@ -300,6 +301,7 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
                 val baseName = voice?.baseVoiceName?.ifBlank { voiceId.removePrefix("gemini:") }
                     ?: voiceId.removePrefix("gemini:")
                 GeminiTtsEngine.synthesizeToWavFile(
+                    context = getApplication(),
                     text = text,
                     baseVoiceName = baseName,
                     stylePrompt = "",
@@ -406,6 +408,7 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
             val previewFile = repository.getPreviewAudioFile("designer_${baseVoiceName}_${System.currentTimeMillis()}")
             try {
                 val result = GeminiTtsEngine.synthesizeToWavFile(
+                    context = getApplication(),
                     text = textToSpeak,
                     baseVoiceName = baseVoiceName,
                     stylePrompt = combinedDirection,
@@ -485,6 +488,7 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
                 }
             } else {
                 val generated = GeminiTtsEngine.synthesizeToWavFile(
+                    context = getApplication(),
                     text = textToSpeak,
                     baseVoiceName = baseVoiceName,
                     stylePrompt = combinedDirection,
@@ -653,7 +657,8 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
         playbackController.clearLoadedAudio()
         val curSettings = settings.value
         val fallbackVoice = _editor.value.defaultVoiceId.ifBlank {
-            allVoices.value.firstOrNull { it.isOffline }?.id ?: allVoices.value.firstOrNull()?.id.orEmpty()
+            geminiStudioVoices.firstOrNull { it.baseVoiceName == "Kore" }?.id
+                ?: geminiStudioVoices.first().id
         }
         _editor.value = EditorUiState(
             projectId = 0L,
@@ -741,7 +746,12 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
             projectId = project.id,
             title = project.title,
             scriptText = project.scriptText,
-            defaultVoiceId = project.defaultVoiceId.ifBlank { _editor.value.defaultVoiceId },
+            defaultVoiceId = project.defaultVoiceId.ifBlank {
+                _editor.value.defaultVoiceId.ifBlank {
+                    geminiStudioVoices.firstOrNull { it.baseVoiceName == "Kore" }?.id
+                        ?: geminiStudioVoices.first().id
+                }
+            },
             speechSpeed = project.speechSpeed,
             speechPitch = project.speechPitch,
             chunkSizeChars = project.chunkSizeChars,

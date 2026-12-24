@@ -1,12 +1,16 @@
 package com.example.engine
 
+import android.content.Context
 import android.util.Log
 import com.example.data.model.TtsVoiceInfo
 import com.example.data.model.VoiceQualityLevel
 import com.example.data.model.VoiceSource
+import com.example.firebase.configureAppCheck
+import com.example.firebase.ensureFirebaseInitialized
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.InlineDataPart
 import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.firebase.ai.type.QuotaExceededException
@@ -98,11 +102,17 @@ object GeminiTtsEngine {
     }
 
     @OptIn(PublicPreviewAPI::class)
-    private fun getOrCreateModel(modelName: String, voiceName: String): GenerativeModel {
+    private fun getOrCreateModel(
+        context: Context,
+        modelName: String,
+        voiceName: String
+    ): GenerativeModel {
+        val app = ensureFirebaseInitialized(context).getOrThrow()
+        configureAppCheck(context, null)
         val safeVoice = voiceName.trim().ifBlank { "Kore" }
-        val key = "$modelName::$safeVoice"
+        val key = "${app.name}::$modelName::$safeVoice"
         return modelCache.getOrPut(key) {
-            Firebase.ai.generativeModel(
+            Firebase.ai(app = app, backend = GenerativeBackend.googleAI()).generativeModel(
                 modelName = modelName,
                 generationConfig = generationConfig {
                     responseModalities = listOf(ResponseModality.AUDIO)
@@ -117,6 +127,7 @@ object GeminiTtsEngine {
      * and writes a playable RIFF/WAVE file to [outputFile].
      */
     suspend fun synthesizeToWavFile(
+        context: Context,
         text: String,
         baseVoiceName: String,
         stylePrompt: String = "",
@@ -137,6 +148,7 @@ object GeminiTtsEngine {
 
         // Attempt 1: Primary Gemini TTS model
         val primaryAttempt = runCatchingModel(
+            context = context.applicationContext ?: context,
             modelName = PRIMARY_MODEL,
             voiceName = resolvedVoice,
             prompt = fullPrompt,
@@ -157,6 +169,7 @@ object GeminiTtsEngine {
         if (primaryErr != null && shouldFailover(primaryErr)) {
             Log.w(TAG, "Primary TTS model $PRIMARY_MODEL failed (${primaryErr.message}); trying fallback $FALLBACK_MODEL")
             val fallbackAttempt = runCatchingModel(
+                context = context.applicationContext ?: context,
                 modelName = FALLBACK_MODEL,
                 voiceName = resolvedVoice,
                 prompt = fullPrompt,
@@ -181,6 +194,7 @@ object GeminiTtsEngine {
     }
 
     private suspend fun runCatchingModel(
+        context: Context,
         modelName: String,
         voiceName: String,
         prompt: String,
@@ -188,7 +202,7 @@ object GeminiTtsEngine {
         outputFile: File
     ): Result<File> {
         return try {
-            val model = getOrCreateModel(modelName, voiceName)
+            val model = getOrCreateModel(context, modelName, voiceName)
             val response = withTimeout(timeoutMs) {
                 model.generateContent(prompt)
             }
@@ -288,6 +302,8 @@ object GeminiTtsEngine {
         val msg = error.message.orEmpty()
         val lower = msg.lowercase()
         return when {
+            lower.contains("not initialized") || lower.contains("firebaseapp") || lower.contains("google_app_id") ->
+                "AI voice engine is not initialized in this build. Please restart the app or check Firebase configuration."
             lower.contains("403") || lower.contains("app check") || lower.contains("attestation") ->
                 "AI voice request was rejected by App Check. Restart the app or check your network connection."
             lower.contains("unable to resolve host") || lower.contains("network") || lower.contains("connection") ->
