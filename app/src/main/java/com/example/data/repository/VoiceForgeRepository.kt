@@ -19,11 +19,13 @@ class VoiceForgeRepository(
 ) {
     private val audioRootDir: File = File(context.filesDir, "voiceforge_audio").apply { mkdirs() }
     private val previewDir: File = File(context.cacheDir, "voiceforge_previews").apply { mkdirs() }
+    private val customVoicesDir: File = File(context.filesDir, "voiceforge_custom_voices").apply { mkdirs() }
 
     val projectsFlow: Flow<List<ProjectEntity>> = dao.observeAllProjects()
     val favoriteVoiceIdsFlow: Flow<Set<String>> = dao.observeFavoriteVoiceIds().map { it.toSet() }
     val downloadHistoryFlow: Flow<List<DownloadHistoryEntity>> = dao.observeDownloadHistory()
     val settingsFlow: Flow<StudioSettingsEntity> = dao.observeSettings().map { it ?: StudioSettingsEntity() }
+    val customVoicesFlow: Flow<List<com.example.data.local.CustomVoiceEntity>> = dao.observeCustomVoices()
 
     fun getProjectAudioDir(projectId: Long): File =
         File(audioRootDir, "project_$projectId").apply { mkdirs() }
@@ -37,6 +39,11 @@ class VoiceForgeRepository(
     fun getPreviewAudioFile(voiceId: String): File {
         val safe = voiceId.replace(Regex("[^a-zA-Z0-9_]"), "_").take(64)
         return File(previewDir, "preview_$safe.wav")
+    }
+
+    fun getCustomVoiceSampleFile(name: String): File {
+        val safe = name.replace(Regex("[^a-zA-Z0-9_]"), "_").take(40).ifBlank { "custom_voice" }
+        return File(customVoicesDir, "voice_${safe}_${System.currentTimeMillis()}.wav")
     }
 
     suspend fun getProject(projectId: Long): ProjectEntity? = dao.getProjectById(projectId)
@@ -95,8 +102,18 @@ class VoiceForgeRepository(
 
     suspend fun saveSettings(settings: StudioSettingsEntity) = dao.upsertSettings(settings)
 
+    suspend fun saveCustomVoice(voice: com.example.data.local.CustomVoiceEntity): Long =
+        dao.insertCustomVoice(voice)
+
+    suspend fun deleteCustomVoice(voice: com.example.data.local.CustomVoiceEntity) = withContext(Dispatchers.IO) {
+        dao.deleteCustomVoiceById(voice.id)
+        voice.sampleAudioPath?.let { path ->
+            runCatching { File(path).delete() }
+        }
+    }
+
     suspend fun calculateAudioStorageBytes(): Long = withContext(Dispatchers.IO) {
-        folderSize(audioRootDir) + folderSize(previewDir)
+        folderSize(audioRootDir) + folderSize(previewDir) + folderSize(customVoicesDir)
     }
 
     suspend fun clearCachedPreviews(): Long = withContext(Dispatchers.IO) {

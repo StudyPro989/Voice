@@ -10,10 +10,8 @@ import java.io.BufferedOutputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.abs
 import kotlin.math.sqrt
 
 data class ParsedWav(
@@ -33,7 +31,8 @@ object WavAudioEngine {
     }
 
     /**
-     * Parses a real RIFF/WAVE file (16-bit PCM or 8-bit PCM), downmixing to mono 16-bit PCM.
+     * Parses a real RIFF/WAVE file (PCM 8/16/24/32-bit, IEEE Float32, or WAVE_FORMAT_EXTENSIBLE),
+     * tolerating streaming placeholder data chunk sizes and downmixing to mono 16-bit PCM.
      */
     fun parseWavFile(file: File): ParsedWav? {
         if (!file.exists() || file.length() < 44L) return null
@@ -58,35 +57,40 @@ object WavAudioEngine {
                 val chunkId = String(bytes, offset, 4, Charsets.US_ASCII)
                 val chunkSize = bb.getInt(offset + 4)
                 val payloadStart = offset + 8
-                if (chunkSize < 0 || payloadStart + chunkSize > bytes.size) {
-                    if (chunkId == "data" && payloadStart < bytes.size) {
-                        dataOffset = payloadStart
-                        dataSize = bytes.size - payloadStart
+
+                if (chunkId == "data") {
+                    dataOffset = payloadStart
+                    dataSize = if (chunkSize <= 0 || payloadStart + chunkSize > bytes.size) {
+                        (bytes.size - payloadStart).coerceAtLeast(0)
+                    } else {
+                        chunkSize
                     }
                     break
                 }
 
-                when (chunkId) {
-                    "fmt " -> if (chunkSize >= 16) {
-                        audioFormat = bb.getShort(payloadStart).toInt() and 0xFFFF
-                        channels = (bb.getShort(payloadStart + 2).toInt() and 0xFFFF).coerceAtLeast(1)
-                        sampleRate = bb.getInt(payloadStart + 4).coerceAtLeast(8000)
-                        bitsPerSample = (bb.getShort(payloadStart + 14).toInt() and 0xFFFF).coerceAtLeast(8)
-                    }
-                    "data" -> {
-                        dataOffset = payloadStart
-                        dataSize = chunkSize
+                if (chunkSize < 0 || payloadStart + chunkSize > bytes.size) {
+                    break
+                }
+
+                if (chunkId == "fmt " && chunkSize >= 16) {
+                    audioFormat = bb.getShort(payloadStart).toInt() and 0xFFFF
+                    channels = (bb.getShort(payloadStart + 2).toInt() and 0xFFFF).coerceAtLeast(1)
+                    sampleRate = bb.getInt(payloadStart + 4).coerceAtLeast(8000)
+                    bitsPerSample = (bb.getShort(payloadStart + 14).toInt() and 0xFFFF).coerceAtLeast(8)
+                    if (audioFormat == 0xFFFE && chunkSize >= 40) {
+                        // Read SubFormat GUID's first 2 bytes (1 = PCM, 3 = IEEE_FLOAT).
+                        audioFormat = bb.getShort(payloadStart + 24).toInt() and 0xFFFF
                     }
                 }
                 offset = payloadStart + chunkSize + (chunkSize and 1)
             }
 
-            if (dataOffset < 0 || dataSize <= 0 || audioFormat != 1) return null
+            if (dataOffset < 0 || dataSize <= 0) return null
+            if (audioFormat != 1 && audioFormat != 3) return null
 
-            val samples = when (bitsPerSample) {
-                16 -> {
-                    val totalShorts = dataSize / 2
-                    val frames = totalShorts / channels
+            val samples: ShortArray = when {
+                audioFormat == 1 && bitsPerSample == 16 -> {
+                    val frames = (dataSize / 2) / channels
                     val mono = ShortArray(frames)
                     var pos = dataOffset
                     for (i in 0 until frames) {
@@ -99,7 +103,7 @@ object WavAudioEngine {
                     }
                     mono
                 }
-                8 -> {
+                audioFormat == 1 && bitsPerSample == 8 -> {
                     val frames = dataSize / channels
                     val mono = ShortArray(frames)
                     var pos = dataOffset
@@ -111,6 +115,51 @@ object WavAudioEngine {
                             pos++
                         }
                         mono[i] = (sum / channels).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                    }
+                    mono
+                }
+                audioFormat == 1 && bitsPerSample == 24 -> {
+                    val frames = (dataSize / 3) / channels
+                    val mono = ShortArray(frames)
+                    var pos = dataOffset
+                    for (i in 0 until frames) {
+                        var sum = 0
+                        for (c in 0 until channels) {
+                            val b1 = bytes[pos + 1].toInt() and 0xFF
+                            val b2 = bytes[pos + 2].toInt() // signed high byte
+                            sum += (b2 shl 8) or b1
+                            pos += 3
+                        }
+                        mono[i] = (sum / channels).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                    }
+                    mono
+                }
+                audioFormat == 1 && bitsPerSample == 32 -> {
+                    val frames = (dataSize / 4) / channels
+                    val mono = ShortArray(frames)
+                    var pos = dataOffset
+                    for (i in 0 until frames) {
+                        var sum = 0L
+                        for (c in 0 until channels) {
+                            sum += bb.getInt(pos).toLong() shr 16
+                            pos += 4
+                        }
+                        mono[i] = (sum / channels).coerceIn(Short.MIN_VALUE.toLong(), Short.MAX_VALUE.toLong()).toShort()
+                    }
+                    mono
+                }
+                audioFormat == 3 && bitsPerSample == 32 -> {
+                    val frames = (dataSize / 4) / channels
+                    val mono = ShortArray(frames)
+                    var pos = dataOffset
+                    for (i in 0 until frames) {
+                        var sum = 0f
+                        for (c in 0 until channels) {
+                            sum += bb.getFloat(pos)
+                            pos += 4
+                        }
+                        val scaled = (sum / channels) * 32767f
+                        mono[i] = scaled.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
                     }
                     mono
                 }
@@ -140,7 +189,7 @@ object WavAudioEngine {
 
             val parsedList = validFiles.mapNotNull { parseWavFile(it) }
             if (parsedList.isEmpty()) {
-                return@withContext Result.failure(IllegalStateException("Generated audio files could not be decoded as PCM WAV."))
+                return@withContext Result.failure(IllegalStateException("Generated audio files could not be decoded as WAV."))
             }
 
             val targetSampleRate = parsedList.maxOf { it.sampleRate }
@@ -197,7 +246,6 @@ object WavAudioEngine {
             val end = ((b + 1) * blockSize).toInt().coerceIn(start + 1, samples.size)
             var sumSq = 0.0
             var count = 0
-            // Stride for very long scripts so waveform extraction stays instantaneous
             val step = ((end - start) / 400).coerceAtLeast(1)
             var i = start
             while (i < end) {
@@ -336,6 +384,58 @@ object WavAudioEngine {
         }
     }
 
+    /**
+     * Writes audio returned by Gemini TTS into a playable RIFF/WAVE file.
+     * If bytes already begin with a RIFF/WAVE header, writes them directly; otherwise wraps
+     * raw mono 16-bit little-endian PCM (e.g., audio/L16;codec=pcm;rate=24000) with a WAV header.
+     */
+    suspend fun writeRawPcmOrWavToFile(
+        audioBytes: ByteArray,
+        mimeType: String,
+        outputFile: File
+    ): Result<File> = withContext(Dispatchers.IO) {
+        try {
+            if (audioBytes.isEmpty()) {
+                return@withContext Result.failure(IllegalStateException("Audio response was empty."))
+            }
+            outputFile.parentFile?.mkdirs()
+
+            val isAlreadyWav = audioBytes.size >= 12 &&
+                audioBytes[0] == 'R'.code.toByte() &&
+                audioBytes[1] == 'I'.code.toByte() &&
+                audioBytes[2] == 'F'.code.toByte() &&
+                audioBytes[3] == 'F'.code.toByte() &&
+                audioBytes[8] == 'W'.code.toByte() &&
+                audioBytes[9] == 'A'.code.toByte() &&
+                audioBytes[10] == 'V'.code.toByte() &&
+                audioBytes[11] == 'E'.code.toByte()
+
+            if (isAlreadyWav) {
+                outputFile.writeBytes(audioBytes)
+                return@withContext Result.success(outputFile)
+            }
+
+            val rateMatch = Regex("rate=(\\d+)").find(mimeType.lowercase())
+            val sampleRate = rateMatch?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceIn(8000, 96000) ?: 24000
+            val channelsMatch = Regex("channels=(\\d+)").find(mimeType.lowercase())
+            val channels = channelsMatch?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceIn(1, 2) ?: 1
+
+            // Ensure even byte count for 16-bit PCM frames
+            val alignedLength = audioBytes.size - (audioBytes.size % (2 * channels))
+            if (alignedLength <= 0) {
+                return@withContext Result.failure(IllegalStateException("PCM audio payload was too short."))
+            }
+
+            DataOutputStream(BufferedOutputStream(FileOutputStream(outputFile))).use { out ->
+                writeWavHeader(out, sampleRate, channels, 16, alignedLength.toLong())
+                out.write(audioBytes, 0, alignedLength)
+            }
+            Result.success(outputFile)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     private fun resampleLinear(input: ShortArray, fromRate: Int, toRate: Int): ShortArray {
         if (input.isEmpty() || fromRate == toRate || fromRate <= 0 || toRate <= 0) return input
         val ratio = fromRate.toDouble() / toRate.toDouble()
@@ -366,8 +466,8 @@ object WavAudioEngine {
         header.putInt((36L + dataLengthBytes).toInt())
         header.put("WAVE".toByteArray(Charsets.US_ASCII))
         header.put("fmt ".toByteArray(Charsets.US_ASCII))
-        header.putInt(16) // PCM subchunk size
-        header.putShort(1.toShort()) // Audio format PCM
+        header.putInt(16)
+        header.putShort(1.toShort())
         header.putShort(channels.toShort())
         header.putInt(sampleRate)
         header.putInt(byteRate)

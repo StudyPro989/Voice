@@ -11,9 +11,10 @@ import androidx.room.RoomDatabase
         ParagraphChunkEntity::class,
         FavoriteVoiceEntity::class,
         DownloadHistoryEntity::class,
-        StudioSettingsEntity::class
+        StudioSettingsEntity::class,
+        CustomVoiceEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class VoiceForgeDatabase : RoomDatabase() {

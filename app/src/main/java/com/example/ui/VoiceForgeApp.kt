@@ -45,7 +45,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -112,9 +114,14 @@ fun VoiceForgeApp(
     val filteredVoices by viewModel.filteredVoices.collectAsStateWithLifecycle()
     val filters by viewModel.voiceFilters.collectAsStateWithLifecycle()
     val previewingVoiceId by viewModel.previewingVoiceId.collectAsStateWithLifecycle()
+    val voiceDesigner by viewModel.voiceDesigner.collectAsStateWithLifecycle()
     val pendingExport by viewModel.pendingExport.collectAsStateWithLifecycle()
 
     val favoriteVoices = remember(allVoices) { allVoices.filter { it.isFavorite } }
+    val customVoicesCount = remember(allVoices) {
+        allVoices.count { it.source == com.example.data.model.VoiceSource.CUSTOM_AI }
+    }
+    var openDesignerTrigger by remember { mutableIntStateOf(0) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(Unit) {
@@ -298,11 +305,17 @@ fun VoiceForgeApp(
                                 projects = projects,
                                 favoriteVoices = favoriteVoices,
                                 previewingVoiceId = previewingVoiceId,
+                                totalAvailableVoices = allVoices.size,
+                                customVoicesCount = customVoicesCount,
                                 onCreateNew = {
                                     viewModel.startNewProject()
                                     navigateTo(NavDestination.CREATE)
                                 },
                                 onOpenVoices = { navigateTo(NavDestination.VOICES) },
+                                onOpenVoiceDesigner = {
+                                    openDesignerTrigger++
+                                    navigateTo(NavDestination.VOICES)
+                                },
                                 onOpenProjects = { navigateTo(NavDestination.PROJECTS) },
                                 onOpenSettings = { navigateTo(NavDestination.SETTINGS) },
                                 onOpenProject = { project ->
@@ -351,7 +364,8 @@ fun VoiceForgeApp(
                                 onSeek = viewModel::seekPlayback,
                                 onPlaybackSpeedChange = viewModel::setPlaybackSpeed,
                                 onVolumeChange = viewModel::setPlaybackVolume,
-                                onExport = viewModel::requestExportCurrentProject
+                                onExport = viewModel::requestExportCurrentProject,
+                                onRetryEngine = viewModel::retryTtsEngineInit
                             )
                         }
 
@@ -363,6 +377,8 @@ fun VoiceForgeApp(
                                 filters = filters,
                                 diagnostics = diagnostics,
                                 previewingVoiceId = previewingVoiceId,
+                                voiceDesigner = voiceDesigner,
+                                openDesignerTrigger = openDesignerTrigger,
                                 onFiltersChange = viewModel::updateVoiceFilters,
                                 onToggleFavorite = viewModel::toggleFavoriteVoice,
                                 onPreviewVoice = viewModel::previewVoice,
@@ -370,7 +386,23 @@ fun VoiceForgeApp(
                                     viewModel.selectDefaultVoice(voice.id)
                                     navigateTo(NavDestination.CREATE)
                                 },
-                                onReloadVoices = viewModel::refreshVoicesAndDiagnostics
+                                onReloadVoices = viewModel::refreshVoicesAndDiagnostics,
+                                onGenerateCustomVoicePreview = viewModel::generateCustomVoicePreview,
+                                onReplayCustomVoicePreview = viewModel::replayCustomVoicePreview,
+                                onSaveCustomVoice = { name, base, gender, accent, style, prompt, sample, onDone ->
+                                    viewModel.saveCustomVoice(
+                                        name = name,
+                                        baseVoiceName = base,
+                                        genderTag = gender,
+                                        accentTag = accent,
+                                        styleTag = style,
+                                        stylePrompt = prompt,
+                                        sampleText = sample,
+                                        onSaved = { onDone() }
+                                    )
+                                },
+                                onDeleteCustomVoice = viewModel::deleteCustomVoice,
+                                onResetVoiceDesigner = viewModel::resetVoiceDesigner
                             )
                         }
 

@@ -88,8 +88,11 @@ fun DashboardScreen(
     projects: List<ProjectEntity>,
     favoriteVoices: List<TtsVoiceInfo>,
     previewingVoiceId: String?,
+    totalAvailableVoices: Int,
+    customVoicesCount: Int,
     onCreateNew: () -> Unit,
     onOpenVoices: () -> Unit,
+    onOpenVoiceDesigner: () -> Unit,
     onOpenProjects: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenProject: (ProjectEntity) -> Unit,
@@ -113,26 +116,10 @@ fun DashboardScreen(
             ) {
                 VoiceForgeBrandMark()
                 StatusPill(
-                    text = when {
-                        diagnostics.isInitializing -> "LOADING"
-                        diagnostics.isTtsReady -> "LOCAL READY"
-                        else -> "ENGINE ERROR"
-                    },
-                    color = when {
-                        diagnostics.isInitializing -> StudioAmber
-                        diagnostics.isTtsReady -> StudioEmerald
-                        else -> StudioRose
-                    },
-                    containerColor = when {
-                        diagnostics.isInitializing -> AmberContainer
-                        diagnostics.isTtsReady -> EmeraldContainer
-                        else -> RoseContainer
-                    },
-                    icon = when {
-                        diagnostics.isInitializing -> Icons.Rounded.Memory
-                        diagnostics.isTtsReady -> Icons.Rounded.CheckCircle
-                        else -> Icons.Rounded.WarningAmber
-                    }
+                    text = "AI STUDIO READY",
+                    color = StudioEmerald,
+                    containerColor = EmeraldContainer,
+                    icon = Icons.Rounded.CheckCircle
                 )
             }
         }
@@ -176,13 +163,13 @@ fun DashboardScreen(
                     )
                     Spacer(modifier = Modifier.height(12.dp))
                     Text(
-                        text = "Forge Studio-Grade\nVoiceovers On-Device",
+                        text = "Generate Real AI\nVoices & Scripts",
                         style = MaterialTheme.typography.displaySmall,
                         color = TextPrimary
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Write long creator scripts, assign paragraph voices, and export lossless WAV or AAC directly from your device.",
+                        text = "Design custom neural voices with tone, accent, and style direction, or generate scripts with 30+ studio voices and export WAV or AAC.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary,
                         modifier = Modifier.fillMaxWidth(0.9f)
@@ -193,10 +180,10 @@ fun DashboardScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         GradientPrimaryButton(
-                            text = "Create Voiceover",
-                            icon = Icons.Rounded.Add,
-                            onClick = onCreateNew,
-                            testTag = "dashboard_create_button"
+                            text = "Create AI Voice",
+                            icon = Icons.Rounded.RecordVoiceOver,
+                            onClick = onOpenVoiceDesigner,
+                            testTag = "dashboard_create_voice_button"
                         )
                         Box(
                             modifier = Modifier
@@ -204,13 +191,13 @@ fun DashboardScreen(
                                 .clip(RoundedCornerShape(16.dp))
                                 .background(StudioCard.copy(alpha = 0.85f))
                                 .border(1.dp, StudioBorder, RoundedCornerShape(16.dp))
-                                .clickable(onClick = onOpenVoices)
+                                .clickable(onClick = onCreateNew)
                                 .padding(horizontal = 16.dp)
-                                .testTag("dashboard_voices_button"),
+                                .testTag("dashboard_create_button"),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = "Voices",
+                                text = "Script Studio",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = TextPrimary
                             )
@@ -228,16 +215,16 @@ fun DashboardScreen(
             ) {
                 MetricTile(
                     label = "VOICES",
-                    value = "${diagnostics.totalVoices}",
-                    subtext = "${diagnostics.offlineVoices} offline",
+                    value = "$totalAvailableVoices",
+                    subtext = "$customVoicesCount custom AI",
                     icon = Icons.Rounded.RecordVoiceOver,
                     accent = ElectricViolet,
                     modifier = Modifier.weight(1f),
                     onClick = onOpenVoices
                 )
                 MetricTile(
-                    label = "LANGUAGES",
-                    value = "${diagnostics.languageCount}",
+                    label = "OFFLINE TTS",
+                    value = "${diagnostics.offlineVoices}",
                     subtext = if (diagnostics.supportsVulkanGpu) "Vulkan GPU" else "CPU Fallback",
                     icon = Icons.Rounded.Memory,
                     accent = ElectricBlue,
@@ -256,39 +243,7 @@ fun DashboardScreen(
             }
         }
 
-        // Engine Status Alert if failed
-        if (diagnostics.initError != null) {
-            item {
-                StudioCardContainer(
-                    borderColor = StudioRose.copy(alpha = 0.5f),
-                    containerColor = RoseContainer
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.WarningAmber,
-                            contentDescription = "Engine error",
-                            tint = StudioRose
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Speech Engine Issue",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = StudioRose
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = diagnostics.initError,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextPrimary
-                            )
-                        }
-                    }
-                }
-            }
-        }
+        // Keep dashboard uncluttered; local TTS errors appear inside On-Device views only
 
         // Favorite Voices Strip
         item {
@@ -333,12 +288,12 @@ fun DashboardScreen(
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Browse ${diagnostics.totalVoices} real device voices",
+                                text = "Explore $totalAvailableVoices studio & custom voices",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = TextPrimary
                             )
                             Text(
-                                text = "Preview on-device speech and pin your go-to narrator.",
+                                text = "Preview neural AI voices or design your own and pin favorites.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
@@ -363,10 +318,19 @@ fun DashboardScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
+                                val (badgeText, badgeColor, badgeBg) = when (voice.source) {
+                                    com.example.data.model.VoiceSource.CUSTOM_AI ->
+                                        Triple("CUSTOM AI", VioletSoft, VioletContainer)
+                                    com.example.data.model.VoiceSource.GEMINI_AI ->
+                                        Triple("AI STUDIO", ElectricBlue, BlueContainer)
+                                    com.example.data.model.VoiceSource.ON_DEVICE ->
+                                        if (voice.isOffline) Triple("ON-DEVICE", StudioEmerald, EmeraldContainer)
+                                        else Triple("NETWORK", StudioAmber, AmberContainer)
+                                }
                                 StatusPill(
-                                    text = if (voice.isOffline) "OFFLINE" else "NETWORK",
-                                    color = if (voice.isOffline) StudioEmerald else StudioAmber,
-                                    containerColor = if (voice.isOffline) EmeraldContainer else AmberContainer
+                                    text = badgeText,
+                                    color = badgeColor,
+                                    containerColor = badgeBg
                                 )
                                 Icon(
                                     imageVector = Icons.Rounded.Favorite,
@@ -555,13 +519,13 @@ fun DashboardScreen(
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Private Local Processing",
+                            text = "No API Keys • Transparent Privacy",
                             style = MaterialTheme.typography.titleMedium,
                             color = TextPrimary
                         )
                         Spacer(modifier = Modifier.height(3.dp))
                         Text(
-                            text = "Scripts, drafts, and synthesized audio stay on this device. No ElevenLabs, OpenAI, or Google Cloud TTS keys are required. Tap to view runtime & model license details.",
+                            text = "Saved scripts, custom voice profiles, and exported WAV/M4A files live locally on your device. AI Studio voices use Firebase AI Logic with no API key or sign-in; On-Device voices never leave your phone.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )

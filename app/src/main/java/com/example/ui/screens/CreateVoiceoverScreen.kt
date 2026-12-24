@@ -143,8 +143,10 @@ fun CreateVoiceoverScreen(
     onPlaybackSpeedChange: (Float) -> Unit,
     onVolumeChange: (Float) -> Unit,
     onExport: (ExportFormat) -> Unit,
+    onRetryEngine: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val clipboard = LocalClipboardManager.current
     var showVoiceSettings by remember { mutableStateOf(true) }
     var voicePickerForChunk by remember { mutableStateOf<Int?>(null) } // null=closed, -1=global, >=0=chunk index
@@ -152,6 +154,12 @@ fun CreateVoiceoverScreen(
 
     val activeVoice = remember(voices, editor.defaultVoiceId) {
         voices.firstOrNull { it.id == editor.defaultVoiceId }
+    }
+    val selectedVoiceIsAi = remember(activeVoice, editor.defaultVoiceId) {
+        activeVoice?.source == com.example.data.model.VoiceSource.GEMINI_AI ||
+            activeVoice?.source == com.example.data.model.VoiceSource.CUSTOM_AI ||
+            editor.defaultVoiceId.startsWith("gemini:") ||
+            editor.defaultVoiceId.startsWith("custom:")
     }
 
     LazyColumn(
@@ -381,7 +389,7 @@ fun CreateVoiceoverScreen(
                                     )
                                     Text(
                                         text = activeVoice?.let {
-                                            "${it.countryLabel} • ${if (it.isOffline) "On-Device" else "Network"}"
+                                            "${it.countryLabel} • ${it.source.badgeLabel}"
                                         } ?: "${voices.size} voices available",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TextSecondary
@@ -540,23 +548,58 @@ fun CreateVoiceoverScreen(
 
                     GradientPrimaryButton(
                         text = when {
+                            !selectedVoiceIsAi && diagnostics.isInitializing -> "Initializing Speech Engine..."
                             hasCompleted && pendingOrFailed > 0 -> "Generate Remaining ($pendingOrFailed)"
                             hasCompleted && pendingOrFailed == 0 -> "Regenerate Full Voiceover"
                             else -> "Generate Voiceover"
                         },
                         icon = Icons.Rounded.AutoAwesome,
-                        enabled = editor.scriptText.isNotBlank() && diagnostics.isTtsReady,
+                        enabled = editor.scriptText.isNotBlank() && (selectedVoiceIsAi || diagnostics.isTtsReady),
+                        isLoading = !selectedVoiceIsAi && diagnostics.isInitializing,
                         onClick = { onGenerate(hasCompleted && pendingOrFailed > 0) },
                         modifier = Modifier.fillMaxWidth(),
                         testTag = "generate_voiceover_button"
                     )
 
-                    if (diagnostics.initError != null) {
-                        Spacer(modifier = Modifier.height(8.dp))
+                    if (!selectedVoiceIsAi && diagnostics.initError != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
                         Text(
                             text = diagnostics.initError,
                             style = MaterialTheme.typography.bodySmall,
                             color = StudioRose
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onRetryEngine,
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("retry_engine_button"),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, tint = ElectricBlue, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Retry Engine", color = TextPrimary)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(android.content.Intent("com.android.settings.TTS_SETTINGS"))
+                                    }
+                                },
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("open_tts_settings_button"),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("TTS Settings", color = VioletSoft)
+                            }
+                        }
+                    } else if (!selectedVoiceIsAi && diagnostics.isTtsReady && voices.none { it.source == com.example.data.model.VoiceSource.ON_DEVICE }) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Using default system voice (${diagnostics.activeEngineLabel}). Tap Library to explore AI Studio voices.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
                         )
                     } else if (generation.statusMessage.isNotBlank()) {
                         Spacer(modifier = Modifier.height(8.dp))
@@ -702,7 +745,7 @@ fun CreateVoiceoverScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "${voice.countryLabel} • ${voice.quality.label} • ${if (voice.isOffline) "Offline" else "Network"}",
+                                    text = "${voice.countryLabel} • ${voice.styleTag} • ${voice.source.badgeLabel}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = TextSecondary
                                 )

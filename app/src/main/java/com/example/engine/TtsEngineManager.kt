@@ -2,10 +2,14 @@ package com.example.engine
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -15,6 +19,7 @@ import com.example.data.model.EngineInfo
 import com.example.data.model.TtsVoiceInfo
 import com.example.data.model.VoiceQualityLevel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,17 +27,22 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
 class TtsEngineManager(private val context: Context) {
 
-    private var tts: TextToSpeech? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val ttsRef = AtomicReference<TextToSpeech?>(null)
     private var voiceMap: Map<String, Voice> = emptyMap()
     private val synthesisMutex = Mutex()
     private var currentEnginePkg: String = ""
+    private var isShutdown = false
 
     private val _voices = MutableStateFlow<List<TtsVoiceInfo>>(emptyList())
     val voices: StateFlow<List<TtsVoiceInfo>> = _voices.asStateFlow()
@@ -41,68 +51,129 @@ class TtsEngineManager(private val context: Context) {
     val diagnostics: StateFlow<EngineDiagnostics> = _diagnostics.asStateFlow()
 
     fun initialize(preferredEnginePackage: String = "") {
+        isShutdown = false
         _diagnostics.value = _diagnostics.value.copy(
             isInitializing = true,
+            isTtsReady = false,
             initError = null
         )
         releaseTtsOnly()
 
-        val initListener = TextToSpeech.OnInitListener { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                val activeTts = tts ?: return@OnInitListener
-                val engines = readInstalledEngines(activeTts)
-                val resolvedPkg = preferredEnginePackage.ifBlank {
-                    activeTts.defaultEngine ?: engines.firstOrNull()?.packageName.orEmpty()
-                }
-                currentEnginePkg = resolvedPkg
-                val engineLabel = engines.firstOrNull { it.packageName == resolvedPkg }?.label
-                    ?: resolvedPkg.ifBlank { "Android System TTS" }
+        val discovered = discoverInstalledEnginesViaPackageManager()
+        val candidates = buildEngineCandidates(preferredEnginePackage, discovered)
+        tryInitializeCandidate(candidates, index = 0, discovered = discovered)
+    }
 
-                val loadedVoices = readRealVoices(activeTts, resolvedPkg, engineLabel)
-                _voices.value = loadedVoices
-                _diagnostics.value = buildDiagnostics(
-                    isReady = true,
-                    activePkg = resolvedPkg,
-                    activeLabel = engineLabel,
-                    engines = engines,
-                    loadedVoices = loadedVoices,
-                    initError = null
-                )
-            } else {
-                val engines = try {
-                    val temp = tts
-                    if (temp != null) readInstalledEngines(temp) else emptyList()
-                } catch (_: Exception) {
-                    emptyList()
+    private fun buildEngineCandidates(
+        preferred: String,
+        discovered: List<EngineInfo>
+    ): List<String> {
+        val list = mutableListOf<String>()
+        if (preferred.isNotBlank()) list.add(preferred)
+        list.add("") // System default engine
+        discovered.forEach { info ->
+            if (info.packageName.isNotBlank() && !list.contains(info.packageName)) {
+                list.add(info.packageName)
+            }
+        }
+        return list.distinct()
+    }
+
+    private fun tryInitializeCandidate(
+        candidates: List<String>,
+        index: Int,
+        discovered: List<EngineInfo>
+    ) {
+        if (isShutdown) return
+        if (index >= candidates.size) {
+            _voices.value = emptyList()
+            _diagnostics.value = buildDiagnostics(
+                isReady = false,
+                activePkg = "",
+                activeLabel = "Unavailable",
+                engines = discovered,
+                loadedVoices = emptyList(),
+                initError = "No working on-device TextToSpeech engine found. Install or enable a speech engine (e.g. Speech Services by Google) in Android Settings, then tap Retry Engine."
+            )
+            return
+        }
+
+        val candidatePkg = candidates[index]
+        val localRef = AtomicReference<TextToSpeech?>(null)
+        val handled = AtomicBoolean(false)
+
+        val listener = TextToSpeech.OnInitListener { status ->
+            // Defer to main looper so localRef / ttsRef are guaranteed assigned even on synchronous callback.
+            mainHandler.post {
+                if (isShutdown || !handled.compareAndSet(false, true)) return@post
+                val activeTts = localRef.get() ?: ttsRef.get()
+                if (status == TextToSpeech.SUCCESS && activeTts != null) {
+                    ttsRef.set(activeTts)
+                    val engines = mergeEngines(discovered, readInstalledEngines(activeTts))
+                    val resolvedPkg = candidatePkg.ifBlank {
+                        activeTts.defaultEngine.orEmpty()
+                            .ifBlank { engines.firstOrNull()?.packageName.orEmpty() }
+                    }
+                    currentEnginePkg = resolvedPkg
+                    val engineLabel = engines.firstOrNull { it.packageName == resolvedPkg }?.label
+                        ?: resolvedPkg.ifBlank { "Android System TTS" }
+
+                    ensureFallbackLanguage(activeTts)
+                    val loadedVoices = readRealVoices(activeTts, resolvedPkg, engineLabel)
+                    _voices.value = loadedVoices
+                    _diagnostics.value = buildDiagnostics(
+                        isReady = true,
+                        activePkg = resolvedPkg,
+                        activeLabel = engineLabel,
+                        engines = engines,
+                        loadedVoices = loadedVoices,
+                        initError = null
+                    )
+                } else {
+                    try {
+                        activeTts?.stop()
+                        activeTts?.shutdown()
+                    } catch (_: Exception) {
+                    }
+                    if (ttsRef.get() === activeTts) {
+                        ttsRef.set(null)
+                    }
+                    tryInitializeCandidate(candidates, index + 1, discovered)
                 }
-                _voices.value = emptyList()
-                _diagnostics.value = buildDiagnostics(
-                    isReady = false,
-                    activePkg = preferredEnginePackage,
-                    activeLabel = "Unavailable",
-                    engines = engines,
-                    loadedVoices = emptyList(),
-                    initError = "On-device TextToSpeech engine failed to initialize (status $status). Install or enable a speech engine in Android Settings."
-                )
             }
         }
 
-        tts = try {
-            if (preferredEnginePackage.isNotBlank()) {
-                TextToSpeech(context.applicationContext, initListener, preferredEnginePackage)
-            } else {
-                TextToSpeech(context.applicationContext, initListener)
+        // Always construct TextToSpeech on the main thread for reliable service binding.
+        mainHandler.post {
+            if (isShutdown) return@post
+            try {
+                val created = if (candidatePkg.isNotBlank()) {
+                    TextToSpeech(context.applicationContext, listener, candidatePkg)
+                } else {
+                    TextToSpeech(context.applicationContext, listener)
+                }
+                localRef.set(created)
+                ttsRef.set(created)
+
+                // Safety timeout in case a broken engine never calls onInit.
+                mainHandler.postDelayed({
+                    if (!isShutdown && handled.compareAndSet(false, true)) {
+                        try {
+                            created.stop()
+                            created.shutdown()
+                        } catch (_: Exception) {
+                        }
+                        if (ttsRef.get() === created) {
+                            ttsRef.set(null)
+                        }
+                        tryInitializeCandidate(candidates, index + 1, discovered)
+                    }
+                }, 8_000L)
+            } catch (_: Exception) {
+                if (handled.compareAndSet(false, true)) {
+                    tryInitializeCandidate(candidates, index + 1, discovered)
+                }
             }
-        } catch (e: Exception) {
-            _diagnostics.value = buildDiagnostics(
-                isReady = false,
-                activePkg = preferredEnginePackage,
-                activeLabel = "Unavailable",
-                engines = emptyList(),
-                loadedVoices = emptyList(),
-                initError = e.localizedMessage ?: "Failed to bind Android TextToSpeech service."
-            )
-            null
         }
     }
 
@@ -116,8 +187,12 @@ class TtsEngineManager(private val context: Context) {
     }
 
     fun reloadVoices() {
-        val activeTts = tts ?: return
-        val engines = readInstalledEngines(activeTts)
+        val activeTts = ttsRef.get()
+        if (activeTts == null || !_diagnostics.value.isTtsReady) {
+            initialize(currentEnginePkg)
+            return
+        }
+        val engines = mergeEngines(discoverInstalledEnginesViaPackageManager(), readInstalledEngines(activeTts))
         val engineLabel = engines.firstOrNull { it.packageName == currentEnginePkg }?.label
             ?: currentEnginePkg.ifBlank { "Android System TTS" }
         val loadedVoices = readRealVoices(activeTts, currentEnginePkg, engineLabel)
@@ -138,8 +213,10 @@ class TtsEngineManager(private val context: Context) {
         outputFile: File
     ): Result<File> = synthesisMutex.withLock {
         withContext(Dispatchers.IO) {
-            val activeTts = tts
-                ?: return@withContext Result.failure(IllegalStateException("Speech engine is not initialized."))
+            val activeTts = ttsRef.get()
+                ?: return@withContext Result.failure(
+                    IllegalStateException("Speech engine is not initialized. Tap Retry Engine to reconnect.")
+                )
 
             if (!_diagnostics.value.isTtsReady) {
                 return@withContext Result.failure(
@@ -151,48 +228,104 @@ class TtsEngineManager(private val context: Context) {
                 return@withContext Result.failure(IllegalArgumentException("Cannot synthesize empty text."))
             }
 
-            outputFile.parentFile?.mkdirs()
-            if (outputFile.exists()) outputFile.delete()
+            val firstAttempt = runSingleSynthesis(
+                activeTts = activeTts,
+                text = text,
+                requestedVoiceId = voiceId,
+                useFallbackVoice = false,
+                speed = speed,
+                pitch = pitch,
+                outputFile = outputFile
+            )
+            if (firstAttempt.isSuccess) return@withContext firstAttempt
 
-            val targetVoice = voiceMap[voiceId]
-            if (targetVoice != null) {
-                try {
-                    activeTts.voice = targetVoice
-                } catch (e: Exception) {
-                    return@withContext Result.failure(
-                        IllegalStateException("Selected voice '${targetVoice.name}' could not be activated: ${e.localizedMessage}")
-                    )
-                }
-            }
+            // Automatically retry once with the best local/default voice if the chosen voice failed
+            // (e.g., network voice offline or voice pack not downloaded yet).
+            val fallbackAttempt = runSingleSynthesis(
+                activeTts = activeTts,
+                text = text,
+                requestedVoiceId = voiceId,
+                useFallbackVoice = true,
+                speed = speed,
+                pitch = pitch,
+                outputFile = outputFile
+            )
+            if (fallbackAttempt.isSuccess) return@withContext fallbackAttempt
 
+            firstAttempt
+        }
+    }
+
+    /**
+     * Direct speaker preview fallback when an engine blocks file synthesis.
+     */
+    fun speakDirectPreview(
+        text: String,
+        voiceId: String,
+        speed: Float,
+        pitch: Float
+    ): Boolean {
+        val activeTts = ttsRef.get() ?: return false
+        if (!_diagnostics.value.isTtsReady || text.isBlank()) return false
+        return try {
+            applyVoiceOrFallback(activeTts, voiceId, forceFallback = false)
             activeTts.setSpeechRate(speed.coerceIn(0.5f, 2.0f))
             activeTts.setPitch(pitch.coerceIn(0.5f, 1.8f))
+            val params = Bundle().apply {
+                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "preview_${UUID.randomUUID()}")
+            }
+            activeTts.speak(text, TextToSpeech.QUEUE_FLUSH, params, params.getString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID)) == TextToSpeech.SUCCESS
+        } catch (_: Exception) {
+            false
+        }
+    }
 
-            val utteranceId = "vf_${UUID.randomUUID()}"
-            val result = suspendCancellableCoroutine<Result<File>> { cont ->
+    private suspend fun runSingleSynthesis(
+        activeTts: TextToSpeech,
+        text: String,
+        requestedVoiceId: String,
+        useFallbackVoice: Boolean,
+        speed: Float,
+        pitch: Float,
+        outputFile: File
+    ): Result<File> {
+        outputFile.parentFile?.mkdirs()
+        if (outputFile.exists()) outputFile.delete()
+
+        applyVoiceOrFallback(activeTts, requestedVoiceId, forceFallback = useFallbackVoice)
+        activeTts.setSpeechRate(speed.coerceIn(0.5f, 2.0f))
+        activeTts.setPitch(pitch.coerceIn(0.5f, 1.8f))
+
+        val utteranceId = "vf_${UUID.randomUUID()}"
+        val result = withTimeoutOrNull(35_000L) {
+            suspendCancellableCoroutine<Result<File>> { cont ->
+                var pfd: ParcelFileDescriptor? = null
+
+                fun closePfd() {
+                    try {
+                        pfd?.close()
+                    } catch (_: Exception) {
+                    }
+                    pfd = null
+                }
+
                 activeTts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(id: String?) = Unit
 
                     override fun onDone(id: String?) {
                         if (id == utteranceId && cont.isActive) {
-                            if (outputFile.exists() && outputFile.length() > 44L) {
-                                cont.resume(Result.success(outputFile))
-                            } else {
-                                cont.resume(
-                                    Result.failure(
-                                        IllegalStateException("Engine finished without writing audio data. This voice may require downloading voice data in Android TTS Settings.")
-                                    )
-                                )
-                            }
+                            closePfd()
+                            cont.resume(Result.success(outputFile))
                         }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(id: String?) {
                         if (id == utteranceId && cont.isActive) {
+                            closePfd()
                             cont.resume(
                                 Result.failure(
-                                    IllegalStateException("Speech synthesis failed for utterance. Check voice availability in device settings.")
+                                    IllegalStateException("Speech synthesis failed for this paragraph. Check that voice data is downloaded in Android TTS Settings.")
                                 )
                             )
                         }
@@ -200,6 +333,7 @@ class TtsEngineManager(private val context: Context) {
 
                     override fun onError(id: String?, errorCode: Int) {
                         if (id == utteranceId && cont.isActive) {
+                            closePfd()
                             cont.resume(
                                 Result.failure(
                                     IllegalStateException("Speech synthesis error (code $errorCode): ${describeTtsError(errorCode)}")
@@ -214,11 +348,42 @@ class TtsEngineManager(private val context: Context) {
                         activeTts.stop()
                     } catch (_: Exception) {
                     }
+                    closePfd()
                 }
 
-                val params = Bundle()
-                val queueStatus = activeTts.synthesizeToFile(text, params, outputFile, utteranceId)
+                val params = Bundle().apply {
+                    putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+                }
+
+                val queueStatus = try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        // Use ParcelFileDescriptor on Android 11+ so cross-process TTS services
+                        // can reliably write into app-private filesDir without path permission errors.
+                        val fd = ParcelFileDescriptor.open(
+                            outputFile,
+                            ParcelFileDescriptor.MODE_READ_WRITE or
+                                ParcelFileDescriptor.MODE_CREATE or
+                                ParcelFileDescriptor.MODE_TRUNCATE
+                        )
+                        pfd = fd
+                        activeTts.synthesizeToFile(text, params, fd, utteranceId)
+                    } else {
+                        activeTts.synthesizeToFile(text, params, outputFile, utteranceId)
+                    }
+                } catch (e: Exception) {
+                    closePfd()
+                    if (cont.isActive) {
+                        cont.resume(
+                            Result.failure(
+                                IllegalStateException("Could not start audio file synthesis: ${e.localizedMessage}")
+                            )
+                        )
+                    }
+                    return@suspendCancellableCoroutine
+                }
+
                 if (queueStatus != TextToSpeech.SUCCESS && cont.isActive) {
+                    closePfd()
                     cont.resume(
                         Result.failure(
                             IllegalStateException("Could not queue synthesis request (code $queueStatus). The voice engine may be busy or missing language data.")
@@ -226,29 +391,130 @@ class TtsEngineManager(private val context: Context) {
                     )
                 }
             }
+        } ?: run {
+            try {
+                activeTts.stop()
+            } catch (_: Exception) {
+            }
+            return Result.failure(
+                IllegalStateException("Speech synthesis timed out after 35s. Try a shorter chunk size or switch TTS engine in Settings.")
+            )
+        }
 
-            result
+        if (result.isFailure) return result
+
+        // Give the TTS service a brief moment to flush buffers after onDone.
+        if (!outputFile.exists() || outputFile.length() <= 44L) {
+            delay(120L)
+        }
+
+        return if (outputFile.exists() && outputFile.length() > 44L) {
+            Result.success(outputFile)
+        } else {
+            Result.failure(
+                IllegalStateException("Engine returned empty audio data. Download an offline voice pack in Android TTS Settings and try again.")
+            )
+        }
+    }
+
+    private fun applyVoiceOrFallback(
+        activeTts: TextToSpeech,
+        voiceId: String,
+        forceFallback: Boolean
+    ) {
+        if (!forceFallback) {
+            val targetVoice = voiceMap[voiceId]
+            if (targetVoice != null) {
+                try {
+                    if (activeTts.setVoice(targetVoice) == TextToSpeech.SUCCESS) {
+                        return
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        // Try best offline voice first, then default voice, then explicit Locale fallback.
+        val offlineVoice = voiceMap.values.firstOrNull { voice ->
+            val features = voice.features ?: emptySet()
+            !voice.isNetworkConnectionRequired &&
+                !features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) &&
+                voice.locale?.language.equals("en", ignoreCase = true)
+        } ?: voiceMap.values.firstOrNull { voice ->
+            val features = voice.features ?: emptySet()
+            !voice.isNetworkConnectionRequired &&
+                !features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
+        }
+
+        if (offlineVoice != null) {
+            try {
+                if (activeTts.setVoice(offlineVoice) == TextToSpeech.SUCCESS) {
+                    return
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        try {
+            val defaultVoice = activeTts.defaultVoice
+            if (defaultVoice != null && activeTts.setVoice(defaultVoice) == TextToSpeech.SUCCESS) {
+                return
+            }
+        } catch (_: Exception) {
+        }
+
+        ensureFallbackLanguage(activeTts)
+    }
+
+    private fun ensureFallbackLanguage(activeTts: TextToSpeech) {
+        val localesToTry = listOf(Locale.getDefault(), Locale.US, Locale.UK)
+        for (locale in localesToTry) {
+            try {
+                val res = activeTts.setLanguage(locale)
+                if (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED) {
+                    return
+                }
+            } catch (_: Exception) {
+            }
         }
     }
 
     fun stopSynthesis() {
         try {
-            tts?.stop()
+            ttsRef.get()?.stop()
         } catch (_: Exception) {
         }
     }
 
     fun shutdown() {
+        isShutdown = true
         releaseTtsOnly()
     }
 
     private fun releaseTtsOnly() {
+        val prev = ttsRef.getAndSet(null)
         try {
-            tts?.stop()
-            tts?.shutdown()
+            prev?.stop()
+            prev?.shutdown()
         } catch (_: Exception) {
         }
-        tts = null
+    }
+
+    private fun discoverInstalledEnginesViaPackageManager(): List<EngineInfo> {
+        return try {
+            val pm = context.packageManager
+            val intent = Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE)
+            val resolved = pm.queryIntentServices(intent, 0)
+            resolved.mapNotNull { info ->
+                val pkg = info.serviceInfo?.packageName ?: return@mapNotNull null
+                val label = runCatching {
+                    info.loadLabel(pm).toString()
+                }.getOrDefault(pkg).ifBlank { pkg }
+                EngineInfo(packageName = pkg, label = label, isDefault = false)
+            }.distinctBy { it.packageName }
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     private fun readInstalledEngines(activeTts: TextToSpeech): List<EngineInfo> {
@@ -264,6 +530,17 @@ class TtsEngineManager(private val context: Context) {
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    private fun mergeEngines(a: List<EngineInfo>, b: List<EngineInfo>): List<EngineInfo> {
+        val map = linkedMapOf<String, EngineInfo>()
+        b.forEach { map[it.packageName] = it }
+        a.forEach { info ->
+            if (!map.containsKey(info.packageName)) {
+                map[info.packageName] = info
+            }
+        }
+        return map.values.sortedByDescending { it.isDefault }
     }
 
     private fun readRealVoices(

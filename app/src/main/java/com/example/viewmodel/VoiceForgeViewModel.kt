@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.local.CustomVoiceEntity
 import com.example.data.local.DownloadHistoryEntity
 import com.example.data.local.ParagraphChunkEntity
 import com.example.data.local.ProjectEntity
@@ -20,11 +21,15 @@ import com.example.data.model.ParagraphItem
 import com.example.data.model.PlaybackState
 import com.example.data.model.TtsVoiceInfo
 import com.example.data.model.VoiceFilters
+import com.example.data.model.VoiceQualityLevel
+import com.example.data.model.VoiceSource
 import com.example.data.repository.VoiceForgeRepository
 import com.example.engine.AudioPlaybackController
+import com.example.engine.GeminiTtsEngine
 import com.example.engine.ScriptProcessor
 import com.example.engine.TtsEngineManager
 import com.example.engine.WavAudioEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -69,6 +74,15 @@ data class PendingExportRequest(
     val voiceSummary: String
 )
 
+data class VoiceDesignerState(
+    val isGenerating: Boolean = false,
+    val isSaving: Boolean = false,
+    val previewAudioPath: String? = null,
+    val previewKey: String = "",
+    val error: String? = null,
+    val statusMessage: String = ""
+)
+
 class VoiceForgeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val db = VoiceForgeDatabase.getInstance(application)
@@ -91,6 +105,9 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
     private val _pendingExport = MutableStateFlow<PendingExportRequest?>(null)
     val pendingExport: StateFlow<PendingExportRequest?> = _pendingExport.asStateFlow()
 
+    private val _voiceDesigner = MutableStateFlow(VoiceDesignerState())
+    val voiceDesigner: StateFlow<VoiceDesignerState> = _voiceDesigner.asStateFlow()
+
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
@@ -109,12 +126,46 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
     val favoriteVoiceIds: StateFlow<Set<String>> = repository.favoriteVoiceIdsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
 
+    private val customVoiceEntities: StateFlow<List<CustomVoiceEntity>> = repository.customVoicesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val geminiStudioVoices: List<TtsVoiceInfo> = GeminiTtsEngine.studioVoices()
+
     val allVoices: StateFlow<List<TtsVoiceInfo>> = combine(
+        customVoiceEntities,
         ttsEngine.voices,
         repository.favoriteVoiceIdsFlow
-    ) { voices, favs ->
-        voices.map { it.copy(isFavorite = favs.contains(it.id)) }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    ) { customEntities, deviceVoices, favs ->
+        val customMapped = customEntities.map { entity ->
+            TtsVoiceInfo(
+                id = "custom:${entity.id}",
+                displayName = entity.name,
+                languageCode = "multi",
+                languageLabel = "Multilingual",
+                countryLabel = entity.accentTag.ifBlank { "Custom AI" },
+                genderTag = entity.genderTag.ifBlank { "Neutral" },
+                styleTag = entity.styleTag.ifBlank { "Custom" },
+                quality = VoiceQualityLevel.VERY_HIGH,
+                isOffline = false,
+                enginePackage = GeminiTtsEngine.ENGINE_PACKAGE,
+                engineLabel = "Custom AI • ${entity.baseVoiceName}",
+                isFavorite = favs.contains("custom:${entity.id}"),
+                source = VoiceSource.CUSTOM_AI,
+                baseVoiceName = entity.baseVoiceName,
+                stylePrompt = entity.stylePrompt,
+                description = entity.stylePrompt.ifBlank { "Custom voice built on ${entity.baseVoiceName}." },
+                customVoiceId = entity.id,
+                sampleAudioPath = entity.sampleAudioPath
+            )
+        }
+        val studioMapped = geminiStudioVoices.map { it.copy(isFavorite = favs.contains(it.id)) }
+        val deviceMapped = deviceVoices.map { it.copy(isFavorite = favs.contains(it.id)) }
+        customMapped + studioMapped + deviceMapped
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        geminiStudioVoices
+    )
 
     val filteredVoices: StateFlow<List<TtsVoiceInfo>> = combine(
         allVoices,
@@ -127,17 +178,26 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
                 v.languageLabel.lowercase().contains(q) ||
                 v.countryLabel.lowercase().contains(q) ||
                 v.styleTag.lowercase().contains(q) ||
+                v.description.lowercase().contains(q) ||
+                v.baseVoiceName.lowercase().contains(q) ||
                 v.id.lowercase().contains(q)
+            val matchSource = when (filters.sourceFilter) {
+                "GEMINI_AI" -> v.source == VoiceSource.GEMINI_AI
+                "CUSTOM_AI" -> v.source == VoiceSource.CUSTOM_AI
+                "ON_DEVICE" -> v.source == VoiceSource.ON_DEVICE
+                else -> true
+            }
             val matchLang = filters.languageCode == "ALL" || v.languageCode == filters.languageCode
             val matchGender = filters.genderTag == "ALL" || v.genderTag.equals(filters.genderTag, ignoreCase = true)
             val matchOffline = !filters.offlineOnly || v.isOffline
             val matchFav = !filters.favoritesOnly || v.isFavorite
-            matchQuery && matchLang && matchGender && matchOffline && matchFav
+            matchQuery && matchSource && matchLang && matchGender && matchOffline && matchFav
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), geminiStudioVoices)
 
     private var autoSaveJob: Job? = null
     private var generationJob: Job? = null
+    private var designerJob: Job? = null
     private var isPausedFlag = false
 
     init {
@@ -146,7 +206,13 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
             ttsEngine.initialize(savedSettings.preferredEnginePackage)
             refreshStorageDiagnostics()
 
+            val initialVoice = _editor.value.defaultVoiceId.ifBlank {
+                geminiStudioVoices.firstOrNull { it.baseVoiceName == "Kore" }?.id
+                    ?: geminiStudioVoices.first().id
+            }
+
             _editor.value = _editor.value.copy(
+                defaultVoiceId = initialVoice,
                 speechSpeed = savedSettings.defaultSpeed,
                 speechPitch = savedSettings.defaultPitch,
                 chunkSizeChars = savedSettings.defaultChunkSizeChars
@@ -161,23 +227,20 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
                 }
             }
         }
-
-        // Automatically pick first offline/available voice once engine finishes initializing
-        viewModelScope.launch {
-            ttsEngine.voices.collect { voices ->
-                if (voices.isNotEmpty() && _editor.value.defaultVoiceId.isBlank()) {
-                    val bestDefault = voices.firstOrNull { it.isOffline && it.languageCode == "en" }
-                        ?: voices.firstOrNull { it.isOffline }
-                        ?: voices.first()
-                    _editor.value = _editor.value.copy(defaultVoiceId = bestDefault.id)
-                }
-            }
-        }
     }
 
     fun refreshVoicesAndDiagnostics() {
         ttsEngine.reloadVoices()
         refreshStorageDiagnostics()
+    }
+
+    fun retryTtsEngineInit() {
+        viewModelScope.launch {
+            val savedSettings = repository.getSettings()
+            ttsEngine.initialize(savedSettings.preferredEnginePackage)
+            refreshStorageDiagnostics()
+            emitMessage("Reconnecting to on-device speech engine...")
+        }
     }
 
     fun refreshStorageDiagnostics() {
@@ -207,20 +270,83 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
         emitMessage("Project voice set to $label")
     }
 
+    fun isAiVoiceId(voiceId: String): Boolean =
+        voiceId.startsWith("gemini:") || voiceId.startsWith("custom:")
+
+    private fun resolveVoiceById(voiceId: String): TtsVoiceInfo? =
+        allVoices.value.firstOrNull { it.id == voiceId }
+            ?: geminiStudioVoices.firstOrNull { it.id == voiceId }
+
+    private suspend fun synthesizeChunkWithVoice(
+        text: String,
+        voiceId: String,
+        speed: Float,
+        pitch: Float,
+        outputFile: File
+    ): Result<File> {
+        val voice = resolveVoiceById(voiceId)
+        return when {
+            voice?.source == VoiceSource.CUSTOM_AI -> {
+                GeminiTtsEngine.synthesizeToWavFile(
+                    text = text,
+                    baseVoiceName = voice.baseVoiceName,
+                    stylePrompt = voice.stylePrompt,
+                    speed = speed,
+                    pitch = pitch,
+                    outputFile = outputFile
+                )
+            }
+            voice?.source == VoiceSource.GEMINI_AI || voiceId.startsWith("gemini:") -> {
+                val baseName = voice?.baseVoiceName?.ifBlank { voiceId.removePrefix("gemini:") }
+                    ?: voiceId.removePrefix("gemini:")
+                GeminiTtsEngine.synthesizeToWavFile(
+                    text = text,
+                    baseVoiceName = baseName,
+                    stylePrompt = "",
+                    speed = speed,
+                    pitch = pitch,
+                    outputFile = outputFile
+                )
+            }
+            else -> {
+                ttsEngine.synthesizeToWavFile(
+                    text = text,
+                    voiceId = voiceId,
+                    speed = speed,
+                    pitch = pitch,
+                    outputFile = outputFile
+                )
+            }
+        }
+    }
+
     fun previewVoice(voice: TtsVoiceInfo) {
-        if (!diagnostics.value.isTtsReady) {
-            emitMessage(diagnostics.value.initError ?: "Speech engine is still initializing.")
+        if (voice.source == VoiceSource.ON_DEVICE && !diagnostics.value.isTtsReady) {
+            emitMessage(diagnostics.value.initError ?: "On-device speech engine is still initializing.")
             return
         }
+
+        // If custom voice already has its generated sample WAV, play it immediately
+        val existingSample = voice.sampleAudioPath?.let { File(it) }
+        if (voice.source == VoiceSource.CUSTOM_AI && existingSample != null && existingSample.exists() && existingSample.length() > 44L) {
+            playbackController.playFile(existingSample.absolutePath, "Voice • ${voice.displayName}")
+            return
+        }
+
         viewModelScope.launch {
             _previewingVoiceId.value = voice.id
-            val previewText = if (voice.languageCode == "en") {
-                "Welcome to VoiceForge. This is a live on-device preview of this voice."
-            } else {
-                "VoiceForge. ${voice.languageLabel}."
+            val previewText = when {
+                voice.source == VoiceSource.CUSTOM_AI ->
+                    "Welcome to VoiceForge. This is ${voice.displayName}, your custom neural voice."
+                voice.source == VoiceSource.GEMINI_AI ->
+                    "Hello from VoiceForge. I am ${voice.displayName}, ready to bring your script to life."
+                voice.languageCode == "en" ->
+                    "Welcome to VoiceForge. This is a live on-device preview of this voice."
+                else ->
+                    "VoiceForge. ${voice.languageLabel}."
             }
             val file = repository.getPreviewAudioFile(voice.id)
-            val result = ttsEngine.synthesizeToWavFile(
+            val result = synthesizeChunkWithVoice(
                 text = previewText,
                 voiceId = voice.id,
                 speed = _editor.value.speechSpeed,
@@ -232,8 +358,183 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
                 playbackController.playFile(wav.absolutePath, "Preview • ${voice.displayName}")
                 refreshStorageDiagnostics()
             }.onFailure { err ->
+                if (voice.source == VoiceSource.ON_DEVICE) {
+                    val spokeDirect = ttsEngine.speakDirectPreview(
+                        text = previewText,
+                        voiceId = voice.id,
+                        speed = _editor.value.speechSpeed,
+                        pitch = _editor.value.speechPitch
+                    )
+                    if (spokeDirect) {
+                        emitMessage("Playing live preview via device speaker (file preview unavailable for this voice).")
+                        return@onFailure
+                    }
+                }
                 emitMessage(err.localizedMessage ?: "Preview failed for this voice.")
             }
+        }
+    }
+
+    // Custom AI Voice Generator actions
+    fun resetVoiceDesigner() {
+        designerJob?.cancel()
+        _voiceDesigner.value = VoiceDesignerState()
+    }
+
+    fun generateCustomVoicePreview(
+        baseVoiceName: String,
+        accentTag: String,
+        styleTag: String,
+        stylePrompt: String,
+        sampleText: String
+    ) {
+        val textToSpeak = sampleText.trim()
+            .ifBlank { "Hello! This is a brand new custom voice crafted inside VoiceForge Studio." }
+        val combinedDirection = buildString {
+            if (accentTag.isNotBlank() && accentTag != "Neutral") append("$accentTag accent. ")
+            if (styleTag.isNotBlank()) append("$styleTag vocal tone. ")
+            if (stylePrompt.isNotBlank()) append(stylePrompt.trim())
+        }.trim()
+        val key = "$baseVoiceName|$accentTag|$styleTag|$stylePrompt|$textToSpeak"
+
+        designerJob?.cancel()
+        designerJob = viewModelScope.launch {
+            _voiceDesigner.value = VoiceDesignerState(
+                isGenerating = true,
+                statusMessage = "Generating neural voice sample with $baseVoiceName..."
+            )
+            val previewFile = repository.getPreviewAudioFile("designer_${baseVoiceName}_${System.currentTimeMillis()}")
+            try {
+                val result = GeminiTtsEngine.synthesizeToWavFile(
+                    text = textToSpeak,
+                    baseVoiceName = baseVoiceName,
+                    stylePrompt = combinedDirection,
+                    speed = 1.0f,
+                    pitch = 1.0f,
+                    outputFile = previewFile
+                )
+                result.onSuccess { wav ->
+                    _voiceDesigner.value = VoiceDesignerState(
+                        isGenerating = false,
+                        previewAudioPath = wav.absolutePath,
+                        previewKey = key,
+                        statusMessage = "Voice sample ready — tap Play or Save Voice"
+                    )
+                    playbackController.playFile(wav.absolutePath, "Custom Voice Preview")
+                    refreshStorageDiagnostics()
+                }.onFailure { err ->
+                    _voiceDesigner.value = VoiceDesignerState(
+                        isGenerating = false,
+                        error = err.localizedMessage ?: "Could not generate voice sample."
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            }
+        }
+    }
+
+    fun replayCustomVoicePreview() {
+        val path = _voiceDesigner.value.previewAudioPath ?: return
+        if (File(path).exists()) {
+            playbackController.playFile(path, "Custom Voice Preview")
+        }
+    }
+
+    fun saveCustomVoice(
+        name: String,
+        baseVoiceName: String,
+        genderTag: String,
+        accentTag: String,
+        styleTag: String,
+        stylePrompt: String,
+        sampleText: String,
+        onSaved: (TtsVoiceInfo?) -> Unit
+    ) {
+        val cleanName = name.trim()
+        if (cleanName.isBlank()) {
+            _voiceDesigner.value = _voiceDesigner.value.copy(error = "Give your new voice a name first.")
+            return
+        }
+
+        val textToSpeak = sampleText.trim()
+            .ifBlank { "Hello! This is $cleanName, created inside VoiceForge Studio." }
+        val combinedDirection = buildString {
+            if (accentTag.isNotBlank() && accentTag != "Neutral") append("$accentTag accent. ")
+            if (styleTag.isNotBlank()) append("$styleTag vocal tone. ")
+            if (stylePrompt.isNotBlank()) append(stylePrompt.trim())
+        }.trim()
+        val key = "$baseVoiceName|$accentTag|$styleTag|$stylePrompt|$textToSpeak"
+
+        viewModelScope.launch {
+            _voiceDesigner.value = _voiceDesigner.value.copy(
+                isSaving = true,
+                error = null,
+                statusMessage = "Saving custom voice..."
+            )
+            val savedFile = repository.getCustomVoiceSampleFile(cleanName)
+            val existingPreview = _voiceDesigner.value.previewAudioPath
+                ?.takeIf { _voiceDesigner.value.previewKey == key && File(it).exists() && File(it).length() > 44L }
+
+            val audioPath: String? = if (existingPreview != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        File(existingPreview).copyTo(savedFile, overwrite = true)
+                        savedFile.absolutePath
+                    }.getOrNull()
+                }
+            } else {
+                val generated = GeminiTtsEngine.synthesizeToWavFile(
+                    text = textToSpeak,
+                    baseVoiceName = baseVoiceName,
+                    stylePrompt = combinedDirection,
+                    speed = 1.0f,
+                    pitch = 1.0f,
+                    outputFile = savedFile
+                )
+                generated.onFailure { err ->
+                    _voiceDesigner.value = _voiceDesigner.value.copy(
+                        isSaving = false,
+                        error = err.localizedMessage ?: "Failed to generate sample for this voice."
+                    )
+                    return@launch
+                }.getOrNull()?.absolutePath
+            }
+
+            val newId = repository.saveCustomVoice(
+                CustomVoiceEntity(
+                    name = cleanName,
+                    baseVoiceName = baseVoiceName,
+                    genderTag = genderTag,
+                    accentTag = accentTag,
+                    styleTag = styleTag,
+                    stylePrompt = combinedDirection,
+                    sampleText = textToSpeak,
+                    sampleAudioPath = audioPath
+                )
+            )
+            val customVoiceIdString = "custom:$newId"
+            _editor.value = _editor.value.copy(defaultVoiceId = customVoiceIdString)
+            scheduleAutoSave()
+            refreshStorageDiagnostics()
+            _voiceDesigner.value = VoiceDesignerState()
+            emitMessage("Saved custom voice \"$cleanName\"")
+            onSaved(resolveVoiceById(customVoiceIdString))
+        }
+    }
+
+    fun deleteCustomVoice(voice: TtsVoiceInfo) {
+        val cid = voice.customVoiceId ?: return
+        val entity = customVoiceEntities.value.firstOrNull { it.id == cid } ?: return
+        viewModelScope.launch {
+            repository.deleteCustomVoice(entity)
+            if (_editor.value.defaultVoiceId == voice.id) {
+                _editor.value = _editor.value.copy(
+                    defaultVoiceId = geminiStudioVoices.firstOrNull { it.baseVoiceName == "Kore" }?.id.orEmpty()
+                )
+            }
+            refreshStorageDiagnostics()
+            emitMessage("Deleted custom voice \"${voice.displayName}\"")
         }
     }
 
@@ -488,8 +789,25 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
             emitMessage("Enter or import a script before generating.")
             return
         }
-        if (!diagnostics.value.isTtsReady) {
-            val err = diagnostics.value.initError ?: "Speech engine is not ready yet."
+        val activeVoiceId = _editor.value.defaultVoiceId.ifBlank {
+            geminiStudioVoices.first().id
+        }
+        if (_editor.value.defaultVoiceId.isBlank()) {
+            _editor.value = _editor.value.copy(defaultVoiceId = activeVoiceId)
+        }
+
+        val enforceConsistency = settings.value.enforceProjectVoiceConsistency
+        val usesDeviceTts = current.chunks.any { chunk ->
+            val vId = if (enforceConsistency) activeVoiceId else (chunk.voiceIdOverride ?: activeVoiceId)
+            !isAiVoiceId(vId)
+        } || !isAiVoiceId(activeVoiceId)
+
+        if (usesDeviceTts && diagnostics.value.isInitializing) {
+            emitMessage("On-device speech engine is still initializing — please wait or pick an AI Studio voice.")
+            return
+        }
+        if (usesDeviceTts && !diagnostics.value.isTtsReady) {
+            val err = diagnostics.value.initError ?: "On-device speech engine is not ready. Switch to an AI Studio voice or tap Retry Engine."
             _generation.value = GenerationState(lastError = err, statusMessage = err)
             emitMessage(err)
             return
@@ -558,7 +876,7 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
                 }
 
                 val outFile = repository.getChunkAudioFile(projectId, idx)
-                val result = ttsEngine.synthesizeToWavFile(
+                val result = synthesizeChunkWithVoice(
                     text = chunk.text,
                     voiceId = chosenVoiceId,
                     speed = _editor.value.speechSpeed,
@@ -603,8 +921,8 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
             }
 
             val finalMsg = when {
-                failedCount == 0 -> "Completed all $completedCount paragraphs locally"
-                completedCount == 0 -> "Generation failed for all paragraphs. Check voice pack in Settings."
+                failedCount == 0 -> "Completed all $completedCount paragraphs"
+                completedCount == 0 -> _generation.value.lastError ?: "Generation failed for all paragraphs."
                 else -> "Completed $completedCount of $totalCount paragraphs ($failedCount failed — tap Retry)."
             }
 
@@ -620,8 +938,14 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun retrySingleParagraph(chunkIndex: Int) {
-        if (!diagnostics.value.isTtsReady) {
-            emitMessage(diagnostics.value.initError ?: "Speech engine not ready.")
+        val chunkPreview = _editor.value.chunks.getOrNull(chunkIndex) ?: return
+        val voicePreviewId = if (settings.value.enforceProjectVoiceConsistency) {
+            _editor.value.defaultVoiceId
+        } else {
+            chunkPreview.voiceIdOverride ?: _editor.value.defaultVoiceId
+        }
+        if (!isAiVoiceId(voicePreviewId) && !diagnostics.value.isTtsReady) {
+            emitMessage(diagnostics.value.initError ?: "On-device speech engine not ready.")
             return
         }
         viewModelScope.launch {
@@ -639,7 +963,7 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
             }
 
             val outFile = repository.getChunkAudioFile(projectId, chunkIndex)
-            val result = ttsEngine.synthesizeToWavFile(
+            val result = synthesizeChunkWithVoice(
                 text = chunk.text,
                 voiceId = chosenVoiceId,
                 speed = _editor.value.speechSpeed,
@@ -717,29 +1041,36 @@ class VoiceForgeViewModel(application: Application) : AndroidViewModel(applicati
 
         val combinedFile = repository.getCombinedAudioFile(projectId)
         val combineResult = WavAudioEngine.combineWavFiles(completedFiles, combinedFile)
-        combineResult.onSuccess { totalDuration ->
-            val waveform = WavAudioEngine.extractWaveform(combinedFile, 72)
+        val finalFileAndDuration: Pair<File, Long>? = combineResult.getOrNull()?.let { combinedFile to it }
+            ?: if (completedFiles.size == 1) {
+                val single = completedFiles.first()
+                single to (chunks.firstOrNull { it.audioPath == single.absolutePath }?.durationMs ?: 0L)
+            } else {
+                null
+            }
+
+        if (finalFileAndDuration != null) {
+            val (finalFile, totalDuration) = finalFileAndDuration
             _editor.value = _editor.value.copy(
-                combinedAudioPath = combinedFile.absolutePath,
+                combinedAudioPath = finalFile.absolutePath,
                 totalDurationMs = totalDuration
             )
             val existing = repository.getProject(projectId)
             if (existing != null) {
                 repository.saveProject(
                     existing.copy(
-                        combinedAudioPath = combinedFile.absolutePath,
+                        combinedAudioPath = finalFile.absolutePath,
                         totalDurationMs = totalDuration,
                         completedChunks = completedFiles.size,
                         totalChunks = chunks.size
                     )
                 )
             }
-            playbackController.loadFileWithoutPlaying(combinedFile.absolutePath, _editor.value.title)
-            if (waveform.isNotEmpty() && playbackController.state.value.activeAudioPath == combinedFile.absolutePath) {
-                // Waveform is automatically populated by loadFileWithoutPlaying as well
-            }
-        }.onFailure { err ->
-            emitMessage("Could not combine audio chunks: ${err.localizedMessage}")
+            playbackController.loadFileWithoutPlaying(finalFile.absolutePath, _editor.value.title)
+        } else {
+            emitMessage(
+                "Could not combine audio chunks: ${combineResult.exceptionOrNull()?.localizedMessage ?: "Unsupported WAV format"}"
+            )
         }
     }
 

@@ -282,12 +282,21 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 EngineLicenseRow(
+                    name = "Gemini Neural AI Voices (Firebase AI Logic)",
+                    license = "Firebase App Check",
+                    status = "ACTIVE",
+                    statusColor = ElectricBlue,
+                    statusBg = BlueContainer,
+                    notes = "Powers 30+ studio voices and custom AI voice generation with zero API keys, zero sign-in, and no billing required. Requires internet when synthesizing AI Studio or Custom AI voices."
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                EngineLicenseRow(
                     name = "Android On-Device Neural TTS",
                     license = "System Built-in",
-                    status = "ACTIVE",
+                    status = "LOCAL",
                     statusColor = StudioEmerald,
                     statusBg = EmeraldContainer,
-                    notes = "Powers real speech synthesis, previews, and WAV/M4A exports directly on this device with zero API keys."
+                    notes = "Runs completely offline on this device using installed system speech engines and voice packs."
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 EngineLicenseRow(
@@ -368,10 +377,10 @@ fun SettingsScreen(
                 ) {
                     Icon(Icons.Rounded.Security, contentDescription = null, tint = StudioEmerald)
                     Column {
-                        Text("Privacy First Architecture", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                        Text("Privacy & Data Flow", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "• Scripts, projects, and generated audio remain on this device.\n• Zero mandatory accounts, API keys, or cloud speech uploads.\n• Voice pack downloads are handled strictly by your OS speech engine when requested.\n• This app requests zero broad storage permissions — import/export uses Android's Storage Access Framework.",
+                            text = "• Saved scripts, custom voice profiles, and generated WAV/M4A audio stay on this device.\n• Zero mandatory accounts, paid API keys, or third-party TTS subscriptions.\n• Selecting AI Studio or Custom AI voices sends only the text and voice style prompt to Firebase AI Logic (Gemini TTS) to return real audio.\n• Selecting On-Device voices keeps speech synthesis strictly offline.\n• Import/export uses Android's Storage Access Framework with zero broad storage permissions.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )

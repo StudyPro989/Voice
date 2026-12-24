@@ -19,6 +19,12 @@ enum class VoiceQualityLevel(val label: String, val sortRank: Int) {
     UNKNOWN("System", 0)
 }
 
+enum class VoiceSource(val badgeLabel: String) {
+    GEMINI_AI("AI STUDIO"),
+    CUSTOM_AI("CUSTOM AI"),
+    ON_DEVICE("ON-DEVICE")
+}
+
 data class TtsVoiceInfo(
     val id: String,
     val displayName: String,
@@ -31,7 +37,13 @@ data class TtsVoiceInfo(
     val isOffline: Boolean,
     val enginePackage: String,
     val engineLabel: String,
-    val isFavorite: Boolean = false
+    val isFavorite: Boolean = false,
+    val source: VoiceSource = VoiceSource.ON_DEVICE,
+    val baseVoiceName: String = "",
+    val stylePrompt: String = "",
+    val description: String = "",
+    val customVoiceId: Long? = null,
+    val sampleAudioPath: String? = null
 )
 
 enum class ChunkStatus {
@@ -114,6 +126,7 @@ data class VoiceFilters(
     val query: String = "",
     val languageCode: String = "ALL",
     val genderTag: String = "ALL",
+    val sourceFilter: String = "ALL", // ALL, GEMINI_AI, CUSTOM_AI, ON_DEVICE
     val offlineOnly: Boolean = false,
     val favoritesOnly: Boolean = false
 )

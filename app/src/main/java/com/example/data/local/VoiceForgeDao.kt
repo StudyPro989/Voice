@@ -79,4 +79,14 @@ interface VoiceForgeDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSettings(settings: StudioSettingsEntity)
+
+    // Custom AI Voices
+    @Query("SELECT * FROM custom_voices ORDER BY createdAt DESC")
+    fun observeCustomVoices(): Flow<List<CustomVoiceEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCustomVoice(voice: CustomVoiceEntity): Long
+
+    @Query("DELETE FROM custom_voices WHERE id = :id")
+    suspend fun deleteCustomVoiceById(id: Long)
 }

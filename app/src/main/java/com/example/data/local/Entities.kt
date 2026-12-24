@@ -80,3 +80,17 @@ data class StudioSettingsEntity(
     val preferredExportFormat: String = "WAV",
     val lastActiveProjectId: Long? = null
 )
+
+@Entity(tableName = "custom_voices")
+data class CustomVoiceEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val name: String,
+    val baseVoiceName: String,
+    val genderTag: String,
+    val accentTag: String,
+    val styleTag: String,
+    val stylePrompt: String,
+    val sampleText: String,
+    val sampleAudioPath: String? = null,
+    val createdAt: Long = System.currentTimeMillis()
+)
